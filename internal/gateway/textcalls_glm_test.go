@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -111,6 +112,45 @@ func TestGLMTextCallFunctionTool(t *testing.T) {
 	}
 	if calls[1]["arguments"] != `{"path":"a.md"}` {
 		t.Fatalf("read %v", calls[1]["arguments"])
+	}
+}
+
+// The Chat stream in #9442 splits the opener's suffix across content deltas
+// and ends with a plural closing tag even though it has no plural opener.
+func TestGLMSuffixedTextCallResponsesStream(t *testing.T) {
+	items, raw := responsesItems(t, `{"model":"a/m","stream":true,"input":"Look up demo.",`+
+		`"tools":[{"type":"function","name":"lookup_demo","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}]}`,
+		chunkOf("<tool_call:open"),
+		chunkOf("source>lookup_demo<arg_key:opensource>key</arg_key:opensource>"+
+			"<arg_value:opensource>demo</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"),
+		stopChunk)
+
+	var text, args string
+	for _, e := range events(raw) {
+		switch e["type"] {
+		case "response.output_text.delta":
+			text += e["delta"].(string)
+		case "response.function_call_arguments.delta":
+			args += e["delta"].(string)
+		}
+	}
+	if text != "" || len(items) != 1 {
+		t.Fatalf("streamed text %q, completed items %v", text, items)
+	}
+	call := items[0]
+	callID, _ := call["call_id"].(string)
+	if call["type"] != "function_call" || call["name"] != "lookup_demo" || callID == "" {
+		t.Fatalf("completed call %v", call)
+	}
+	var params map[string]string
+	if err := json.Unmarshal([]byte(args), &params); err != nil || len(params) != 1 || params["key"] != "demo" || call["arguments"] != args {
+		t.Fatalf("argument deltas %q, completed item arguments %v", args, call["arguments"])
+	}
+
+	last := lastResponsesEvent(t, raw)
+	response, _ := last["response"].(map[string]any)
+	if last["type"] != "response.completed" || response["status"] != "completed" || !reflect.DeepEqual(response["output"], []any{call}) {
+		t.Fatalf("terminal event %v, streamed item %v", last, call)
 	}
 }
 
